@@ -168,9 +168,11 @@ checkouts before preparing a workspace.
 | `sources` | Each entry has an `id`, local `checkout` resolved relative to the manifest, Git `ref`, and destination `path` in the workspace. Add expected `sha` to pin a moving ref. An optional `exclude` array omits specific tracked paths. |
 | `packages` | Each entry names its `source` ID, package `path` inside that source (`.` for the root), and npm `name`. Set `build` to an existing script name and `pack` to `true` for packages to pack. |
 | `lockfile` | Path relative to the manifest plus exact `sha256`. Use the same workspace package paths and settings as the lock. |
+| `consumer_lockfile` | Optional pinned replay with a manifest-relative `path`, the lock's `sha256`, and `tarballs` mapping each packed package name to its archive SHA-256. |
 | `overrides`, `allow_builds` | Optional exact registry dependency overrides and a list of dependencies allowed to run install builds. |
-| `tests` | Entries have an `id`, npm `package` name, and an argument array beginning with `node` or `pnpm`. Optional `database` accepts `none`, `sqlite`, or `postgresql`. |
+| `tests` | Entries have an `id`, npm `package` name, and an argument array beginning with `node` or `pnpm`. Optional `database` accepts `none`, `sqlite`, or `postgresql`. Set `database_version` for a SQLite test that verifies its own driver version. |
 | `postgresql` | Exact native server version for PostgreSQL tests. |
+| `timeout_ms` | Optional per-command deadline from 100 to 86,400,000 ms. The default is 600,000 ms. |
 
 Use `workspace:*` or an explicit `workspace:` version range for dependencies
 that must resolve locally. The runner checks that the target package is present,
@@ -185,29 +187,56 @@ lock and uses a frozen install. A newly resolved lock represents a new
 dependency graph and should be recorded as such when comparing
 with historical results.
 
+Use the workspace path printed by `prepare`. The runner verifies canonical
+paths and the prepared manifest, source files, configuration, and lock before
+reuse. `test` and `pack` also verify the generated build tree and installed
+dependencies. Run `build` again to regenerate changed outputs and reinstall
+dependencies. If source, path, or configuration checks fail, prepare a fresh
+workspace from the pinned inputs. Use manifests and repository scripts you
+trust. This workspace is an isolation boundary for build inputs and artifacts.
+Executable scripts still run with the permissions of the invoking user.
+
 `test` runs each command from its package. SQLite tests receive
-`XPELL_INTEGRATION_SQLITE` pointing to a fresh disposable database path.
-PostgreSQL tests need `initdb`, `pg_ctl`, and `postgres` on `PATH` or in
+`XPELL_INTEGRATION_SQLITE` pointing to a fresh disposable database path. If
+declared, `XPELL_INTEGRATION_SQLITE_VERSION` gives the suite its expected
+SQLite version. PostgreSQL tests need `initdb`, `postgres`, and `pg_isready`
+on `PATH` or in
 the directory specified by `XPELL_INTEGRATION_PG_BIN`. The runner starts a
 fresh cluster with a private Unix socket and supplies `PGHOST`, `PGPORT`,
 `PGUSER`, and `PGDATABASE`. Run as a non-root user so `initdb` can start.
 For a suite with its own isolated database launcher, use `database: "none"`
 and run the owning suite. Use trusted repository scripts with synthetic data.
+On timeout, SIGINT, or SIGTERM, the runner stops the active subprocess group
+and cleans up its database. Reports retain command and cleanup errors
+independently.
 
-`pack` uses `pnpm pack`, records SHA-256 for each tarball, and resolves a
-separate lock for an empty consumer workspace. It then performs a frozen
-install from the tarballs and verifies package metadata and local dependency
-resolution. Select transitive workspace runtime dependencies for packing too.
-Tarballs and the consumer lock are under `artifacts/`.
+`pack` hashes the tarballs, installs them with a frozen consumer lock, verifies
+local dependency resolution, and imports each package's resolved entrypoint
+from the clean Node consumer. Select transitive workspace runtime dependencies
+for packing too. The default mode resolves a fresh consumer lock. To replay it,
+take the lock path and archive hashes from `report.json`, keep the lock under
+`artifacts/` with your manifest, and set `consumer_lockfile` in a new workspace.
+Replay requires the same tarball bytes and uses the supplied lock as-is.
 
 `report` writes `report.json` and `report.md` in the workspace. Run
 `xpell integration report "$candidate" "$baseline"` to compare check outcomes.
-A candidate command failure after a comparable baseline pass warrants
-investigation. A failure in both runs needs diagnosis before attributing it
-to a specific cause. Reports record steps, exit status and blocked or missing
-prerequisites without storing child process output. Treat private workspace
+Each attempt records its execution environment, check definition digest,
+and database selection. Comparisons require matching check and environment
+evidence, including a database version for SQLite or PostgreSQL. Source and
+lock changes are shown separately so planned changes can be compared.
+Reports record steps and sanitized failures and omit child process output and
+raw test arguments. Treat private workspace
 manifests, sources, artifacts, and reports as private. Remove the disposable
 workspace after retaining the required evidence.
+
+Run the CLI regression suite with Node 22.23.1 and pnpm 11.25.0 on `PATH`.
+Set `XPELL_INTEGRATION_PG_BIN` to a directory containing the PostgreSQL
+17.12 native tools, including `psql`, to include the real PostgreSQL test.
+
+```sh
+npm run build
+node --test test/integration.test.mjs
+```
 
 ### Future CI integration
 

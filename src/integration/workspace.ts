@@ -1,30 +1,34 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
+  readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { isWithin, Manifest, Package, packagePath, readJson, readManifest } from "./manifest.js";
-import { commandEnvironment, IntegrationError, run, withinDatabase } from "./runner.js";
+import { compare, definition, execution, latestSteps, sourceDeltas, type Check, type Execution, type Stage, type Step } from "./evidence.js";
+import { isWithin, Manifest, Package, packagePath, pathKey, readJson, readManifest, validateManifest } from "./manifest.js";
+import { canonical, clearGenerated, digest, fingerprint, generatedPaths, guardRootPaths, installedFingerprint, required,
+  verifySourceLinks, type Inventory } from "./provenance.js";
+import { checkInterrupted, failure, IntegrationError, Runner, withinDatabase } from "./runner.js";
 
-type Stage = "prepare" | "lock" | "build" | "test" | "pack";
-type Status = "passed" | "failed";
-
-interface Step {
-  stage: Stage;
-  id: string;
-  status: Status;
-  kind?: IntegrationError["kind"];
-  detail?: string;
+interface Prepared {
+  root: string;
+  manifest: string;
+  revisions: string;
+  configs: Record<string, string>;
+  sources: Inventory;
 }
 
 interface State {
   manifest: Manifest;
   revisions: Record<string, string>;
+  prepared?: Prepared;
+  generated?: string[];
+  build?: { lock: string; tree: string; installed: string; execution: Execution };
   lock_sha256?: string;
   pack_lock_sha256?: string;
+  consumer?: { mode: "fresh" | "replay"; lock: string };
   tarballs?: Record<string, { file: string; sha256: string }>;
   steps: Step[];
 }
@@ -50,7 +54,17 @@ interface Member {
 const stateFile = "integration.json";
 const lockFile = "pnpm-lock.yaml";
 const workspaceFile = "pnpm-workspace.yaml";
-const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+const consumerLock = ".consumer-lock.yaml";
+
+const smokeEntrypoint = `
+  import { realpathSync } from "node:fs";
+  import { sep } from "node:path";
+  import { fileURLToPath } from "node:url";
+  const [name, installed] = process.argv.slice(1);
+  const entry = await import.meta.resolve(name);
+  if (!realpathSync(fileURLToPath(entry)).startsWith(installed + sep)) process.exit(1);
+  await import(entry);
+`;
 
 function writeAtomic(path: string, contents: string) {
   const temporary = path + "." + randomUUID();
@@ -64,10 +78,6 @@ function writeAtomic(path: string, contents: string) {
 
 function writeJson(path: string, value: unknown) {
   writeAtomic(path, JSON.stringify(value, null, 2) + "\n");
-}
-
-function required(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new IntegrationError(message);
 }
 
 function config(root: string, manifest: Manifest, dirs: string[], overrides = manifest.overrides) {
@@ -88,14 +98,18 @@ function config(root: string, manifest: Manifest, dirs: string[], overrides = ma
   });
 }
 
-function verifyToolchain(manifest: Manifest, root: string, env: NodeJS.ProcessEnv) {
-  const node = run("node", ["--version"], root, env, "Node.js version check", "pipe");
-  const pnpm = run("pnpm", ["--version"], root, env, "pnpm version check", "pipe");
-  if (node !== `v${manifest.node}` || process.version !== node || pnpm !== manifest.pnpm) {
+async function verifyToolchain(manifest: Manifest, root: string, runner: Runner) {
+  const node = await runner.run("node", ["-p",
+    "JSON.stringify([process.version,process.versions.modules,process.platform,process.arch])"], root,
+    "Node.js version check", { stdout: "pipe" });
+  const pnpm = await runner.run("pnpm", ["--version"], root, "pnpm version check", { stdout: "pipe" });
+  if (node !== JSON.stringify([process.version, process.versions.modules, process.platform, process.arch]) ||
+    process.versions.node !== manifest.node || pnpm !== manifest.pnpm) {
     throw new IntegrationError(
       `Toolchain mismatch (need Node ${manifest.node} and pnpm ${manifest.pnpm})`, "infrastructure",
     );
   }
+  return execution(pnpm);
 }
 
 function dependencies(metadata: PackageJson) {
@@ -105,11 +119,14 @@ function dependencies(metadata: PackageJson) {
 
 function workspacePackages(root: string, manifest: Manifest) {
   const members = new Map<string, Member>();
+  const directories = new Set<string>();
   for (const pkg of manifest.packages) {
     const path = packagePath(root, manifest, pkg);
-    required(existsSync(join(path, "package.json")), `Missing package.json for ${pkg.name}`);
-    required(realpathSync(path) === path && realpathSync(join(path, "package.json")) === join(path, "package.json"),
-      `Workspace package path uses a symlink: ${pkg.name}`);
+    const stat = canonical(root, path, "directory");
+    const identity = `${stat.dev}:${stat.ino}`;
+    required(!directories.has(identity), `Package directories alias one another: ${pkg.name}`);
+    directories.add(identity);
+    canonical(root, join(path, "package.json"), "file");
     const metadata = readJson(join(path, "package.json")) as PackageJson;
     required(metadata.name === pkg.name, `Unexpected package name for ${pkg.name}`);
     required(!pkg.build || metadata.scripts?.[pkg.build], `Missing build script for ${pkg.name}`);
@@ -154,48 +171,46 @@ function verifyLocalLinks(members: Member[]) {
   }
 }
 
-function verifySourceLinks(source: string, dir = source) {
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const path = join(dir, entry.name);
-    if (entry.isDirectory()) verifySourceLinks(source, path);
-    if (entry.isSymbolicLink()) {
-      const target = readlinkSync(path);
-      required(!target.startsWith("/") && isWithin(source, resolve(dir, target)),
-        "Source contains a symlink outside its export.");
+async function materialize(root: string, source: Manifest["sources"][number], runner: Runner) {
+  const checkout = realpathSync(source.checkout);
+  const gitRoot = await runner.run("git", ["rev-parse", "--show-toplevel"], checkout, "Git checkout", { stdout: "pipe" });
+  required(realpathSync(gitRoot) === checkout && !isWithin(checkout, root) && !isWithin(root, checkout),
+    `Source must be a checkout outside this workspace: ${source.id}`);
+  const revision = await runner.run("git", ["rev-parse", "--verify", "--end-of-options", source.ref + "^{commit}"],
+    checkout, "Git ref resolution", { stdout: "pipe" });
+  required(!source.sha || revision === source.sha, `Pinned revision mismatch for ${source.id}`);
+  const tree = await runner.run("git", ["ls-tree", "-rz", "--format=%(objectmode) %(path)", revision],
+    checkout, "Git tree inspection", { stdout: "pipe" });
+  const paths = new Map<string, string>();
+  for (const entry of tree.split("\0").filter(Boolean)) {
+    required(!entry.startsWith("160000 "), `Source contains Git submodules: ${source.id}`);
+    const parts = entry.slice(7).split("/");
+    for (let i = 1; i <= parts.length; i++) {
+      const path = parts.slice(0, i).join("/");
+      const key = pathKey(path);
+      required(!paths.has(key) || paths.get(key) === path, `Source contains case-aliased Git paths: ${source.id}`);
+      paths.set(key, path);
     }
   }
-}
-
-function materialize(root: string, source: Manifest["sources"][number], env: NodeJS.ProcessEnv) {
-  const checkout = realpathSync(source.checkout);
-  const gitRoot = run("git", ["rev-parse", "--show-toplevel"], checkout, env, "Git checkout", "pipe");
-  required(realpathSync(gitRoot) === checkout && !isWithin(checkout, root),
-    `Source must be a checkout outside this workspace: ${source.id}`);
-  const revision = run("git", ["rev-parse", "--verify", "--end-of-options", source.ref + "^{commit}"],
-    checkout, env, "Git ref resolution", "pipe");
-  required(!source.sha || revision === source.sha, `Pinned revision mismatch for ${source.id}`);
-  required(!run("git", ["ls-tree", "-r", "--format=%(objectmode)", revision], checkout, env, "Git tree inspection", "pipe")
-    .split("\n").includes("160000"), `Source contains Git submodules: ${source.id}`);
 
   const destination = join(root, source.path);
   mkdirSync(destination, { recursive: true });
-  required(isWithin(root, realpathSync(destination)), `Source path escapes workspace: ${source.id}`);
+  canonical(root, destination, "directory");
   const archive = join(root, ".source.tar");
   try {
     const fd = openSync(archive, "wx", 0o600);
     try {
-      run("git", ["archive", "--format=tar", revision], checkout, env, "Git source export", fd);
+      await runner.run("git", ["archive", "--format=tar", revision], checkout, "Git source export", { stdout: fd });
     } finally {
       closeSync(fd);
     }
-    run("tar", ["-xf", archive, "-C", destination], root, env, "Git source extraction");
+    await runner.run("tar", ["-xf", archive, "-C", destination], root, "Git source extraction");
     for (const exclusion of source.exclude ?? []) {
       const path = join(destination, exclusion);
-      required(dirname(path) === realpathSync(dirname(path)), "Source exclusion uses a symlink parent.");
+      canonical(root, dirname(path), "directory");
       lstatSync(path);
       rmSync(path, { recursive: true });
     }
-    verifySourceLinks(destination);
   } finally {
     rmSync(archive, { force: true });
   }
@@ -203,50 +218,84 @@ function materialize(root: string, source: Manifest["sources"][number], env: Nod
 }
 
 class Workspace {
-  readonly env: NodeJS.ProcessEnv;
+  readonly runner: Runner;
+  private readonly invocation = randomUUID();
+  private execution = execution();
 
-  constructor(readonly root: string, readonly state: State) {
-    this.env = commandEnvironment(root);
+  constructor(readonly root: string, public state: State, signal: AbortSignal) {
+    this.runner = new Runner(root, signal, state.manifest.timeout_ms);
   }
 
   save() {
     writeJson(join(this.root, stateFile), this.state);
   }
 
-  step(stage: Stage, id: string, action: () => void) {
+  async step(stage: Stage, id: string, action: () => unknown, check?: Check) {
+    const attempt = { stage, id, invocation: this.invocation, check };
     try {
-      action();
-      this.state.steps.push({ stage, id, status: "passed" });
+      await action();
+      this.state.steps.push({ ...attempt, status: "passed", execution: this.execution });
     } catch (error) {
-      const kind = error instanceof IntegrationError ? error.kind : "configuration";
-      const detail = error instanceof IntegrationError ? error.message : "Invalid input or filesystem operation";
-      this.state.steps.push({ stage, id, status: "failed", kind, detail });
-      throw new IntegrationError(`${stage}/${id}: ${detail}`, kind);
+      const { kind, message, cleanup, interrupted } = failure(error);
+      this.state.steps.push({ ...attempt, status: "failed", execution: this.execution, kind, detail: message, cleanup });
+      throw new IntegrationError(`${stage}/${id}: ${message}`, kind, cleanup, interrupted);
     } finally {
       this.save();
     }
   }
 
   pnpm(args: string[], cwd: string, label: string) {
-    run("pnpm", args, cwd, this.env, label);
+    return this.runner.run("pnpm", args, cwd, label);
   }
 
   lockPath() {
     return join(this.root, lockFile);
   }
 
+  async toolchain() {
+    this.execution = await verifyToolchain(this.state.manifest, this.root, this.runner);
+  }
+
+  requirePrepared() {
+    const { manifest, prepared, revisions } = this.state;
+    required(prepared && prepared.root === this.root && prepared.manifest === fingerprint(manifest) &&
+      prepared.revisions === fingerprint(revisions), "Prepared manifest or revision identity changed. Prepare a fresh workspace.");
+    guardRootPaths(this.root);
+    for (const name of [workspaceFile, "package.json", ...(manifest.consumer_lockfile ? [consumerLock] : [])]) {
+      const path = join(this.root, name);
+      canonical(this.root, path, "file");
+      required(digest(path) === prepared.configs[name], "Prepared configuration changed. Prepare a fresh workspace.");
+    }
+    const installed = new Set<string>();
+    const rootModules = join(this.root, "node_modules");
+    if (existsSync(rootModules)) installed.add(rootModules);
+    const sources = verifySourceLinks(this.root, manifest, installed);
+    generatedPaths(prepared.sources, sources);
+    return { sources, installed };
+  }
+
   requireLock() {
-    required(this.state.lock_sha256 && existsSync(this.lockPath()) &&
-      this.state.lock_sha256 === digest(this.lockPath()), "Missing or changed lockfile. Use a fresh prepare or lock.");
+    required(this.state.lock_sha256 && existsSync(this.lockPath()), "Missing workspace lock. Run integration lock.");
+    canonical(this.root, this.lockPath(), "file");
+    required(this.state.lock_sha256 === digest(this.lockPath()) &&
+      (!this.state.manifest.lockfile || this.state.manifest.lockfile.sha256 === this.state.lock_sha256),
+      "Workspace lock changed. Restore the pinned lock or prepare a fresh workspace.");
   }
 
   requireBuild() {
     this.requireLock();
-    const build = this.state.steps.filter(step => step.stage === "build").at(-1);
-    required(build?.id === "complete" && build.status === "passed", "A successful build is required.");
+    const { build } = this.state;
+    const last = this.state.steps.filter(step => step.stage === "build").at(-1);
+    required(build && last?.id === "complete" && last.status === "passed",
+      "A successful build is required. Run integration build.");
+    const current = this.requirePrepared();
+    required(build.lock === this.state.lock_sha256 && build.tree === fingerprint(current.sources) &&
+      fingerprint(build.execution) === fingerprint(this.execution) &&
+      build.installed === installedFingerprint(this.root, current.installed),
+      "Build evidence is stale. Run integration build again in the pinned environment.");
   }
 
-  run(stage: Exclude<Stage, "prepare">) {
+  async run(stage: Exclude<Stage, "prepare">) {
     const guard = join(this.root, ".integration-busy");
     try {
       mkdirSync(guard);
@@ -255,22 +304,22 @@ class Workspace {
     }
 
     try {
-      Object.assign(this.state, readJson(join(this.root, stateFile)));
+      this.state = readWorkspaceState(this.root);
       const { manifest } = this.state;
-      this.step(stage, "toolchain", () => {
-        const prepared = this.state.steps.find(step => step.stage === "prepare" && step.id === "complete");
-        required(prepared?.status === "passed", "Workspace preparation did not complete.");
-        verifyToolchain(manifest, this.root, this.env);
-      });
       let members: Member[];
-      this.step(stage, "packages", () => { members = workspacePackages(this.root, manifest); });
-
+      let current: ReturnType<Workspace["requirePrepared"]>;
+      await this.step(stage, "inputs", () => { current = this.requirePrepared(); });
+      await this.step(stage, "toolchain", () => this.toolchain());
+      await this.step(stage, "packages", () => { members = workspacePackages(this.root, manifest); });
       if (stage === "lock") {
-        this.step(stage, "resolve", () => {
-          required(!existsSync(this.lockPath()) && !this.state.lock_sha256, "Workspace lock is already pinned.");
+        await this.step(stage, "resolve", async () => {
+          required(!generatedPaths(this.state.prepared.sources, current.sources).length && !current.installed.size,
+            "Unexpected source additions. Prepare a fresh workspace before locking.");
+          required(!lstatSync(this.lockPath(), { throwIfNoEntry: false }) && !this.state.lock_sha256, "Workspace lock is already pinned.");
           try {
-            this.pnpm(["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile"],
+            await this.pnpm(["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile"],
               this.root, "Dependency resolution");
+            canonical(this.root, this.lockPath(), "file");
             this.state.lock_sha256 = digest(this.lockPath());
           } catch (error) {
             rmSync(this.lockPath(), { force: true });
@@ -278,29 +327,16 @@ class Workspace {
           }
         });
       } else if (stage === "build") {
-        this.step(stage, "install", () => {
-          this.requireLock();
-          this.pnpm(["install", "--frozen-lockfile"], this.root, "Frozen install");
-          this.requireLock();
-        });
-        this.step(stage, "local-links", () => verifyLocalLinks(members));
-        for (const member of members) {
-          if (!member.pkg.build) continue;
-          this.step(stage, member.pkg.name, () => this.pnpm(["run", member.pkg.build], member.path, "Build script"));
-        }
-        this.step(stage, "verify", () => {
-          this.requireLock();
-          verifyLocalLinks(members);
-        });
+        await this.build(members, current);
       } else {
-        this.step(stage, "build-evidence", () => {
+        await this.step(stage, "build-evidence", () => {
           this.requireBuild();
           verifyLocalLinks(members);
         });
-        if (stage === "test") this.test(members);
-        else this.pack(members);
+        if (stage === "test") await this.test(members);
+        else await this.pack(members);
       }
-      this.step(stage, "complete", () => {});
+      await this.step(stage, "complete", () => checkInterrupted(this.runner.signal));
     } finally {
       try {
         this.report();
@@ -310,30 +346,85 @@ class Workspace {
     }
   }
 
-  test(members: Member[]) {
-    const tests = this.state.manifest.tests ?? [];
-    this.step("test", "selection", () => required(tests.length, "Manifest has no test commands."));
-    const failures: IntegrationError[] = [];
-    for (const test of tests) {
-      const member = members.find(item => item.pkg.name === test.package);
-      try {
-        this.step("test", test.id, () => {
-          withinDatabase(this.root, test.database ?? "none", this.state.manifest.postgresql, this.env, env => {
-            const [executable, ...args] = test.command;
-            run(executable, args, member.path, env, "Test command");
-          });
-        });
-      } catch (error) {
-        failures.push(error);
+  async build(members: Member[], current: ReturnType<Workspace["requirePrepared"]>) {
+    await this.step("build", "reset", () => {
+      this.state.build = undefined;
+      this.requireLock();
+      const previous = new Set(this.state.generated ?? []);
+      const paths = generatedPaths(this.state.prepared.sources, current.sources);
+      required(paths.every(path => previous.has(path)), "Unexpected source additions. Prepare a fresh workspace before building.");
+      for (const directory of current.installed) {
+        canonical(this.root, directory, "directory");
+        rmSync(directory, { recursive: true });
       }
+      clearGenerated(this.root, paths);
+    });
+
+    try {
+      await this.step("build", "install", async () => {
+        await this.pnpm(["install", "--frozen-lockfile"], this.root, "Frozen install");
+        this.requireLock();
+      });
+      await this.step("build", "local-links", () => verifyLocalLinks(members));
+      for (const member of members) {
+        const { build, name } = member.pkg;
+        if (!build) continue;
+        const command = ["pnpm", "run", build];
+        await this.step("build", name, () => this.pnpm(command.slice(1), member.path, "Build script"),
+          definition(command, this.runner.timeout, name, "none", undefined, member.metadata.scripts[build]));
+      }
+      await this.step("build", "verify", () => {
+        this.requireLock();
+        verifyLocalLinks(members);
+        const tree = this.requirePrepared();
+        checkInterrupted(this.runner.signal);
+        this.state.build = { lock: this.state.lock_sha256, tree: fingerprint(tree.sources),
+          installed: installedFingerprint(this.root, tree.installed), execution: this.execution };
+      });
+    } finally {
+      // Retain the generated inventory after a failed build so a retry can start clean.
+      try {
+        this.state.generated = generatedPaths(this.state.prepared.sources, this.requirePrepared().sources);
+      } catch {
+        this.state.build = undefined;
+      }
+      this.save();
     }
-    if (failures.length) throw failures[0];
   }
 
-  pack(members: Member[]) {
+  async test(members: Member[]) {
+    const tests = this.state.manifest.tests ?? [];
+    await this.step("test", "selection", () => required(tests.length, "Manifest has no test commands."));
+    let failed: IntegrationError | undefined;
+    for (const test of tests) {
+      const member = members.find(item => item.pkg.name === test.package);
+      const [executable, ...args] = test.command;
+      const script = executable === "pnpm" && args[0] === "run" ? member.metadata.scripts?.[args[1]] : undefined;
+      const backend = test.database ?? "none";
+      const version = backend === "postgresql" ? this.state.manifest.postgresql : test.database_version;
+      try {
+        await this.step("test", test.id, async () => {
+          this.requireBuild();
+          verifyLocalLinks(members);
+          await withinDatabase(this.runner, this.root, backend, version, async env => {
+            await this.runner.run(executable, args, member.path, "Test command", { env });
+          });
+        }, definition(test.command, this.runner.timeout, test.package, backend, version, script));
+      } catch (error) {
+        if (failure(error).interrupted) throw error;
+        failed ??= failure(error);
+      }
+    }
+    if (failed) throw failed;
+  }
+
+  async pack(members: Member[]) {
     const packed = members.filter(member => member.pkg.pack);
     const base = join(this.root, "artifacts");
-    this.step("pack", "prepare", () => {
+    this.state.tarballs = undefined;
+    this.state.pack_lock_sha256 = undefined;
+    this.state.consumer = undefined;
+    await this.step("pack", "prepare", () => {
       required(packed.length, "No packages selected for packing.");
       for (const member of packed) {
         for (const name of member.local.keys()) {
@@ -349,39 +440,50 @@ class Workspace {
     const attempt = mkdtempSync(join(base, "pack-"));
     const consumer = join(attempt, "consumer");
     mkdirSync(consumer);
+    canonical(this.root, consumer, "directory");
+    const replay = this.state.manifest.consumer_lockfile;
     const artifacts: NonNullable<State["tarballs"]> = Object.create(null);
     const tarballSpecs: Record<string, string> = Object.create(null);
     const packedManifests = new Map<string, string>();
-    this.state.tarballs = undefined;
-    this.state.pack_lock_sha256 = undefined;
     for (const [index, member] of packed.entries()) {
-      this.step("pack", member.pkg.name, () => {
+      await this.step("pack", member.pkg.name, async () => {
+        this.requireBuild();
         const destination = join(attempt, String(index));
         mkdirSync(destination);
-        this.pnpm(["pack", "--pack-destination", destination], member.path, "pnpm pack");
+        await this.pnpm(["pack", "--pack-destination", destination], member.path, "pnpm pack");
+        this.requireBuild();
         const files = readdirSync(destination);
         required(files.length === 1 && /^[a-zA-Z0-9._-]+\.tgz$/.test(files[0]), "Expected one tarball.");
         const path = join(destination, files[0]);
-        const packedManifest = run("tar", ["-xOf", path, "package/package.json"], destination, this.env,
-          "Packed package metadata", "pipe");
-        artifacts[member.pkg.name] = { file: relative(this.root, path), sha256: digest(path) };
+        canonical(this.root, path, "file");
+        const sha = digest(path);
+        required(!replay || replay.tarballs[member.pkg.name] === sha, `Tarball SHA-256 mismatch: ${member.pkg.name}`);
+        const packedManifest = await this.runner.run("tar", ["-xOf", path, "package/package.json"], destination,
+          "Packed package metadata", { stdout: "pipe" });
+        artifacts[member.pkg.name] = { file: relative(this.root, path), sha256: sha };
         tarballSpecs[member.pkg.name] = "file:" + relative(consumer, path);
         packedManifests.set(member.pkg.name, packedManifest);
       });
     }
     this.state.tarballs = artifacts;
-    this.step("pack", "clean-install", () => {
+    await this.step("pack", "clean-install", async () => {
       config(consumer, this.state.manifest, [], { ...this.state.manifest.overrides, ...tarballSpecs });
       // An empty nested workspace prevents pnpm from using the parent workspace lock or packages.
       writeJson(join(consumer, "package.json"), {
         private: true, engines: { node: this.state.manifest.node, pnpm: this.state.manifest.pnpm },
         dependencies: tarballSpecs,
       });
-      this.pnpm(["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile"],
-        consumer, "Tarball dependency resolution");
       const packedLock = join(consumer, lockFile);
+      if (replay) copyFileSync(join(this.root, consumerLock), packedLock);
+      else {
+        await this.pnpm(["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile"],
+          consumer, "Tarball dependency resolution");
+      }
+      canonical(this.root, packedLock, "file");
       this.state.pack_lock_sha256 = digest(packedLock);
-      this.pnpm(["install", "--frozen-lockfile"], consumer, "Clean tarball install");
+      required(!replay || replay.sha256 === this.state.pack_lock_sha256, "Consumer replay lock SHA-256 mismatch.");
+      this.state.consumer = { mode: replay ? "replay" : "fresh", lock: relative(this.root, packedLock) };
+      await this.pnpm(["install", "--frozen-lockfile"], consumer, "Clean tarball install");
       required(digest(packedLock) === this.state.pack_lock_sha256, "Tarball install changed its lockfile.");
       for (const member of packed) {
         const path = realpathSync(join(consumer, "node_modules", member.pkg.name));
@@ -403,98 +505,130 @@ class Workspace {
         }
       }
     });
+    for (const member of packed) {
+      await this.step("pack", "smoke/" + member.pkg.name, async () => {
+        const installed = realpathSync(join(consumer, "node_modules", member.pkg.name));
+        await this.runner.run("node", ["--input-type=module", "--eval", smokeEntrypoint, member.pkg.name, installed],
+          consumer, "Packed package entrypoint");
+      }, definition(["node", "import", member.pkg.name], this.runner.timeout, member.pkg.name));
+    }
   }
 
   report(baseline?: State) {
-    const { manifest, revisions, lock_sha256, pack_lock_sha256, tarballs } = this.state;
+    const { manifest, revisions, lock_sha256, pack_lock_sha256, tarballs, consumer } = this.state;
     required(!baseline || baseline.manifest.profile === "baseline", "Comparison requires a baseline workspace.");
-    const comparable = baseline?.manifest.node === manifest.node && baseline?.manifest.pnpm === manifest.pnpm;
-    const current = new Map(this.state.steps.map(step => [`${step.stage}/${step.id}`, step]));
-    const previous = new Map(baseline?.steps.map(step => [`${step.stage}/${step.id}`, step]));
-    const steps = Array.from(current.values(), step => {
-      const match = previous.get(`${step.stage}/${step.id}`);
-      let comparison: string | undefined;
-      if (step.status === "failed") {
-        if (step.kind === "infrastructure") comparison = "infrastructure blocker";
-        else if (step.kind === "configuration") comparison = "configuration blocker";
-        else if (baseline) {
-          if (!comparable) comparison = "baseline toolchain differs";
-          else if (match?.status === "passed") comparison = "candidate failure after baseline pass";
-          else if (match?.kind === "command") comparison = "also failed in baseline";
-          else comparison = "baseline result unavailable";
-        }
-      }
-      return { ...step, comparison };
-    });
-    const data = { schema: 1, profile: manifest.profile, node: manifest.node, pnpm: manifest.pnpm,
-      platform: process.platform, arch: process.arch, node_abi: process.versions.modules,
-      postgresql: manifest.postgresql, revisions, lock_sha256, pack_lock_sha256, tarballs,
+    const current = latestSteps(this.state.steps);
+    const previous = latestSteps(baseline?.steps ?? []);
+    const steps = Array.from(current.entries(), ([id, step]) => ({
+      ...step, comparison: compare(step, previous.get(id), Boolean(baseline)),
+    }));
+    const compared_to = baseline && {
+      revisions: baseline.revisions,
+      lock_sha256: baseline.lock_sha256,
+      source_deltas: sourceDeltas(manifest, revisions, baseline.manifest, baseline.revisions),
+      source_lock_changed: lock_sha256 !== baseline.lock_sha256,
+      consumer_lock_changed: pack_lock_sha256 !== baseline.pack_lock_sha256,
+    };
+    const data = { schema: 2, profile: manifest.profile, node: manifest.node, pnpm: manifest.pnpm,
+      postgresql: manifest.postgresql, revisions, lock_sha256, pack_lock_sha256, tarballs, consumer,
+      build: this.state.build,
       exclusions: Object.fromEntries(manifest.sources.filter(source => source.exclude?.length)
         .map(source => [source.id, source.exclude])),
-      compared_to: baseline && { revisions: baseline.revisions, lock_sha256: baseline.lock_sha256 },
-      steps, attempts: this.state.steps };
+      compared_to, steps, attempts: this.state.steps };
     writeJson(join(this.root, "report.json"), data);
     const text = [
       `# Integration workspace — ${data.profile}`, "",
-      `Node ${data.node} (ABI ${data.node_abi}) · pnpm ${data.pnpm} · ${data.platform}/${data.arch}`, "",
+      `Pinned toolchain: Node ${data.node} · pnpm ${data.pnpm}`, "",
       ...Object.entries(revisions).map(([id, sha]) => `- ${id} \`${sha}\``),
       ...Object.entries(data.exclusions).map(([id, exclusions]) => `- ${id} export omits ${exclusions.join(", ")}`),
       "", `Workspace lock SHA-256: ${lock_sha256 ?? "unavailable"}`,
-      ...(baseline ? [`Baseline lock SHA-256: ${baseline.lock_sha256 ?? "unavailable"}`] : []),
+      ...(compared_to ? [
+        `Baseline workspace lock SHA-256: ${compared_to.lock_sha256 ?? "unavailable"}`,
+        `Baseline consumer lock SHA-256: ${baseline.pack_lock_sha256 ?? "unavailable"}`,
+        ...compared_to.source_deltas.map(source => `- Source delta ${source.id}: ${source.from ?? "absent"} → ${source.to ?? "absent"}`),
+      ] : []),
       `Tarball install lock SHA-256: ${pack_lock_sha256 ?? "unavailable"}`,
+      ...(consumer ? [`Consumer lock mode: ${consumer.mode === "fresh" ? "fresh resolution" : "pinned replay"}`] : []),
       ...Object.entries(tarballs ?? {}).map(([name, entry]) => `- ${name} \`${entry.sha256}\``), "",
-      "| Stage / check | Status | Detail |", "| --- | --- | --- |",
-      ...steps.map(step => `| ${step.stage}/${step.id} | ${step.status} | ${[step.detail, step.comparison].filter(Boolean).join(" · ")} |`),
+      "| Stage / check | Status | Execution | Detail |", "| --- | --- | --- | --- |",
+      ...steps.map(step => {
+        const host = step.execution;
+        const environment = host ? `${host.platform}/${host.arch} ${host.os_release} · Node ${host.node} ABI ${host.node_abi} · pnpm ${host.pnpm ?? "unchecked"}` : "";
+        const database = step.check?.database;
+        const check = database && `DB ${database.backend}${database.version ? " " + database.version : ""}`;
+        const detail = [check, step.detail, step.cleanup && `Cleanup: ${step.cleanup}`, step.comparison].filter(Boolean).join(" · ");
+        return `| ${step.stage}/${step.id} | ${step.status} | ${environment} | ${detail} |`;
+      }),
       "",
     ];
     writeAtomic(join(this.root, "report.md"), text.join("\n"));
   }
 }
 
-export function prepare(path: string) {
+export async function prepare(path: string, signal: AbortSignal) {
   const manifest = readManifest(path);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "xpell-integration-")));
   chmodSync(root, 0o700);
   console.log(root);
   const manifestDir = dirname(resolve(path));
-  const workspace = new Workspace(root, { manifest, revisions: Object.create(null), steps: [] });
+  const workspace = new Workspace(root, { manifest, revisions: Object.create(null), steps: [] }, signal);
   try {
-    workspace.step("prepare", "toolchain", () => verifyToolchain(manifest, root, workspace.env));
+    await workspace.step("prepare", "toolchain", () => workspace.toolchain());
     for (const source of manifest.sources) {
-      workspace.step("prepare", source.id, () => {
-        workspace.state.revisions[source.id] = materialize(root, {
+      await workspace.step("prepare", source.id, async () => {
+        workspace.state.revisions[source.id] = await materialize(root, {
           ...source, checkout: resolve(manifestDir, source.checkout),
-        }, workspace.env);
+        }, workspace.runner);
       });
     }
-    workspace.step("prepare", "packages", () => {
+    await workspace.step("prepare", "packages", () => {
       const members = workspacePackages(root, manifest);
       config(root, manifest, members.map(member => relative(root, member.path)));
     });
-    if (manifest.lockfile) {
-      workspace.step("prepare", "lockfile", () => {
-        const supplied = resolve(manifestDir, manifest.lockfile.path);
-        required(digest(supplied) === manifest.lockfile.sha256, "Input lockfile SHA-256 mismatch.");
-        copyFileSync(supplied, workspace.lockPath());
-        workspace.state.lock_sha256 = digest(workspace.lockPath());
-        required(workspace.state.lock_sha256 === manifest.lockfile.sha256, "Copied lockfile SHA-256 mismatch.");
+    const configs = [workspaceFile, "package.json"];
+    if (manifest.lockfile || manifest.consumer_lockfile) {
+      await workspace.step("prepare", "lockfile", () => {
+        for (const [pin, filename] of [[manifest.lockfile, lockFile], [manifest.consumer_lockfile, consumerLock]] as const) {
+          if (!pin) continue;
+          const supplied = resolve(manifestDir, pin.path);
+          required(digest(supplied) === pin.sha256, "Input lockfile SHA-256 mismatch.");
+          const destination = join(root, filename);
+          copyFileSync(supplied, destination);
+          required(digest(destination) === pin.sha256, "Copied lockfile SHA-256 mismatch.");
+        }
+        workspace.state.lock_sha256 = manifest.lockfile?.sha256;
+        if (manifest.consumer_lockfile) configs.push(consumerLock);
       });
     }
-    workspace.step("prepare", "complete", () => {});
+    await workspace.step("prepare", "complete", () => {
+      checkInterrupted(signal);
+      workspace.state.prepared = {
+        root, manifest: fingerprint(manifest), revisions: fingerprint(workspace.state.revisions),
+        configs: Object.fromEntries(configs.map(name => [name, digest(join(root, name))])),
+        sources: verifySourceLinks(root, manifest),
+      };
+    });
   } finally {
     workspace.report();
   }
 }
 
-export function openWorkspace(path: string) {
+function readWorkspaceState(root: string): State {
+  const marker = join(root, stateFile);
+  canonical(root, marker, "file");
+  const state = readJson(marker) as State;
+  validateManifest(state.manifest);
+  required(Array.isArray(state.steps) && state.revisions && typeof state.revisions === "object",
+    "Invalid integration workspace marker.");
+  return state;
+}
+
+export function openWorkspace(path: string, signal: AbortSignal) {
   try {
     const root = realpathSync(path);
-    const marker = join(root, stateFile);
-    required(realpathSync(marker) === marker, "Invalid integration workspace marker.");
-    const state = readJson(marker) as State;
-    required(state.manifest.schema === 1 && Array.isArray(state.steps), "Invalid integration workspace marker.");
-    return new Workspace(root, state);
+    required(realpathSync(resolve(path)) === root && resolve(path) === root, "Workspace root must be canonical.");
+    return new Workspace(root, readWorkspaceState(root), signal);
   } catch {
-    throw new IntegrationError("Cannot open integration workspace.");
+    throw new IntegrationError("Cannot open integration workspace. Use its canonical path and a valid marker.");
   }
 }

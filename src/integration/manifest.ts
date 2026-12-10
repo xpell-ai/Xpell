@@ -26,6 +26,12 @@ export interface Test {
   package: string;
   command: ["node" | "pnpm", ...string[]];
   database?: Database;
+  database_version?: string;
+}
+
+interface LockedFile {
+  path: string;
+  sha256: string;
 }
 
 export interface Manifest {
@@ -36,16 +42,19 @@ export interface Manifest {
   sources: Source[];
   packages: Package[];
   tests?: Test[];
-  lockfile?: { path: string; sha256: string };
+  lockfile?: LockedFile;
+  consumer_lockfile?: LockedFile & { tarballs: Record<string, string> };
   overrides?: Record<string, string>;
   allow_builds?: string[];
   postgresql?: string;
+  timeout_ms?: number;
 }
 
 const id = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const name = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const version = /^\d+\.\d+\.\d+$/;
 const sha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+export const sha256 = /^[a-f0-9]{64}$/;
 
 export function readJson(path: string) {
   return JSON.parse(readFileSync(path, "utf8"));
@@ -69,13 +78,22 @@ function unique(values: string[], field: string) {
 }
 
 export function readManifest(path: string): Manifest {
-  let manifest: Manifest;
+  let manifest: unknown;
   try {
     manifest = readJson(path);
   } catch {
     throw new IntegrationError("Cannot read integration manifest JSON");
   }
 
+  return validateManifest(manifest);
+}
+
+export function pathKey(path: string) {
+  return path.normalize("NFC").toLowerCase();
+}
+
+export function validateManifest(value: unknown): Manifest {
+  const manifest = value as Manifest;
   requireValue(manifest?.schema === 1, "schema");
   requireValue(["baseline", "candidate"].includes(manifest.profile), "profile");
   requireValue(matches(manifest.node, version) && matches(manifest.pnpm, version), "node/pnpm versions");
@@ -91,12 +109,14 @@ export function readManifest(path: string): Manifest {
     requireValue(source.exclude === undefined ||
       (Array.isArray(source.exclude) && source.exclude.every(path => safePath(path))), "source exclusions");
     requireValue(!["package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "integration.json",
-      "report.json", "report.md", "node_modules", "artifacts"].includes(source.path.split("/")[0]), "reserved source path");
+      "report.json", "report.md", "node_modules", "artifacts", "pnpmfile.cjs"].includes(pathKey(source.path.split("/")[0])),
+      "reserved source path");
   }
   unique(manifest.sources.map(source => source.id), "source id");
   for (const source of manifest.sources) {
+    const path = pathKey(source.path);
     requireValue(!manifest.sources.some(other => other !== source &&
-      (other.path === source.path || source.path.startsWith(other.path + "/"))), "overlapping source paths");
+      (pathKey(other.path) === path || path.startsWith(pathKey(other.path) + "/"))), "overlapping source paths");
   }
 
   for (const pkg of manifest.packages) {
@@ -106,11 +126,30 @@ export function readManifest(path: string): Manifest {
     requireValue(pkg.pack === undefined || typeof pkg.pack === "boolean", "package pack");
   }
   unique(manifest.packages.map(pkg => pkg.name), "package name");
-  unique(manifest.packages.map(pkg => `${pkg.source}/${pkg.path}`), "package path");
+  unique(manifest.packages.map(pkg => pathKey(`${pkg.source}/${pkg.path}`)), "package path");
+  const prefixes = new Map<string, string>();
+  const sourcePaths = new Map(manifest.sources.map(source => [source.id, source.path]));
+  for (const path of [...sourcePaths.values(), ...manifest.packages.map(pkg =>
+    pkg.path === "." ? sourcePaths.get(pkg.source) : sourcePaths.get(pkg.source) + "/" + pkg.path)]) {
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length; i++) {
+      const prefix = parts.slice(0, i).join("/");
+      const key = pathKey(prefix);
+      requireValue(!prefixes.has(key) || prefixes.get(key) === prefix, "case-aliased workspace paths");
+      prefixes.set(key, prefix);
+    }
+  }
 
-  if (manifest.lockfile !== undefined) {
-    requireValue(typeof manifest.lockfile?.path === "string" && manifest.lockfile.path.length &&
-      matches(manifest.lockfile.sha256, /^[a-f0-9]{64}$/), "lockfile path/digest");
+  for (const [field, lock] of [["lockfile", manifest.lockfile], ["consumer_lockfile", manifest.consumer_lockfile]] as const) {
+    if (lock === undefined) continue;
+    requireValue(typeof lock?.path === "string" && lock.path.length && matches(lock.sha256, sha256), `${field} path/digest`);
+  }
+  if (manifest.consumer_lockfile !== undefined) {
+    const { tarballs } = manifest.consumer_lockfile;
+    const packed = manifest.packages.filter(pkg => pkg.pack);
+    requireValue(tarballs && typeof tarballs === "object" && !Array.isArray(tarballs) &&
+      packed.length === Object.keys(tarballs).length && packed.length &&
+      packed.every(pkg => Object.hasOwn(tarballs, pkg.name) && matches(tarballs[pkg.name], sha256)), "consumer_lockfile tarballs");
   }
   if (manifest.allow_builds !== undefined) {
     requireValue(Array.isArray(manifest.allow_builds) &&
@@ -124,14 +163,18 @@ export function readManifest(path: string): Manifest {
     }
   }
   requireValue(manifest.postgresql === undefined || matches(manifest.postgresql, /^\d+\.\d+(?:\.\d+)?$/), "postgresql");
+  requireValue(manifest.timeout_ms === undefined ||
+    (Number.isInteger(manifest.timeout_ms) && manifest.timeout_ms >= 100 && manifest.timeout_ms <= 86_400_000), "timeout_ms");
   if (manifest.tests !== undefined) requireValue(Array.isArray(manifest.tests), "tests");
   for (const test of manifest.tests ?? []) {
     requireValue(matches(test?.id, id) && manifest.packages.some(pkg => pkg.name === test.package) &&
-      !["toolchain", "packages", "build-evidence", "complete", "selection"].includes(test.id), "test id/package");
+      !["inputs", "toolchain", "packages", "build-evidence", "complete", "selection"].includes(test.id), "test id/package");
     requireValue(Array.isArray(test.command) && ["node", "pnpm"].includes(test.command[0]) &&
       test.command.length > 1 && test.command.every(arg => typeof arg === "string" && !arg.includes("\0")), "test command");
     requireValue([undefined, "none", "sqlite", "postgresql"].includes(test.database), "test database");
     requireValue(test.database !== "postgresql" || manifest.postgresql, "postgresql version for test");
+    requireValue(test.database_version === undefined || (test.database === "sqlite" &&
+      matches(test.database_version, version)), "SQLite test database_version");
   }
   unique((manifest.tests ?? []).map(test => test.id), "test id");
   return manifest;

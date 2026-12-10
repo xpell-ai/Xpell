@@ -9,7 +9,7 @@ const parsed = parseArgs(argv);
 
 switch (parsed.command) {
   case "integration":
-    process.exitCode = runIntegration(argv.slice(1));
+    process.exitCode = await runIntegration(argv.slice(1));
     break;
 
   case "create":

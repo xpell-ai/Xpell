@@ -9,7 +9,7 @@ const usage = `Usage:
   xpell integration pack <workspace>
   xpell integration report <workspace> [baseline-workspace]`;
 
-export function runIntegration(args: string[]): number {
+export async function runIntegration(args: string[]): Promise<number> {
   const [stage, path, baseline, ...extra] = args;
   if (!stage || stage === "--help" || stage === "help") {
     console.log(usage);
@@ -19,19 +19,23 @@ export function runIntegration(args: string[]): number {
     console.error(usage);
     return 1;
   }
+  const lifecycle = new AbortController();
+  const interrupt = () => lifecycle.abort();
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
   try {
     switch (stage) {
       case "prepare":
-        prepare(path);
+        await prepare(path, lifecycle.signal);
         return 0;
       case "lock":
       case "build":
       case "test":
       case "pack":
-        openWorkspace(path).run(stage);
+        await openWorkspace(path, lifecycle.signal).run(stage);
         return 0;
       case "report":
-        openWorkspace(path).report(baseline ? openWorkspace(baseline).state : undefined);
+        openWorkspace(path, lifecycle.signal).report(baseline ? openWorkspace(baseline, lifecycle.signal).state : undefined);
         return 0;
       default:
         console.error(usage);
@@ -39,6 +43,10 @@ export function runIntegration(args: string[]): number {
     }
   } catch (error) {
     console.error(error instanceof IntegrationError ? error.message : "Could not process integration input.");
+    if (error instanceof IntegrationError && error.cleanup) console.error("Cleanup failed: " + error.cleanup);
     return 1;
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
   }
 }
