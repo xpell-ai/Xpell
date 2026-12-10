@@ -1,5 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import semver from "semver";
+import { parse as parseYaml } from "yaml";
 import {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
@@ -8,10 +11,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { compare, definition, execution, latestSteps, pnpmScript, sourceDeltas,
   type Check, type Execution, type Stage, type Step } from "./evidence.js";
-import { isWithin, Manifest, Package, packagePath, pathKey, readJson, readManifest, validateManifest } from "./manifest.js";
+import { browserAssetFile, isWithin, Manifest, Package, packagePath, pathKey, readJson,
+  readManifest, validateManifest } from "./manifest.js";
 import { canonical, clearGenerated, digest, fingerprint, generatedPaths, guardRootPaths, installedFingerprint, required,
   verifySourceLinks, type Inventory } from "./provenance.js";
 import { checkInterrupted, failure, IntegrationError, Runner, withinDatabase } from "./runner.js";
+import { inTestCopy } from "./test-workspace.js";
 
 interface Prepared {
   root: string;
@@ -57,6 +62,11 @@ const lockFile = "pnpm-lock.yaml";
 const workspaceFile = "pnpm-workspace.yaml";
 const consumerLock = ".consumer-lock.yaml";
 
+function preparedConfigs(manifest: Manifest) {
+  return [workspaceFile, "package.json", ...(manifest.consumer_lockfile ? [consumerLock] : []),
+    ...(manifest.browser_assets ?? []).map((_, index) => browserAssetFile(index))];
+}
+
 const smokeEntrypoint = `
   import { realpathSync } from "node:fs";
   import { sep } from "node:path";
@@ -81,14 +91,19 @@ function writeJson(path: string, value: unknown) {
   writeAtomic(path, JSON.stringify(value, null, 2) + "\n");
 }
 
-function config(root: string, manifest: Manifest, dirs: string[], overrides = manifest.overrides) {
+function config(root: string, manifest: Manifest, dirs: string[], overrides = manifest.overrides, members: Member[] = []) {
   const allowBuilds = Object.fromEntries((manifest.allow_builds ?? []).map(pkg => [pkg, true]));
+  const peers = members.flatMap(member => Object.entries(member.metadata.peerDependencies ?? {})
+    .filter(([name, spec]) => member.local.has(name) && !spec.startsWith("workspace:"))
+    .map(([name]) => ({ name, ownLink: [member.metadata.dependencies, member.metadata.devDependencies,
+      member.metadata.optionalDependencies].some(section => Object.hasOwn(section ?? {}, name)) })));
+  const dependencies = Object.fromEntries(peers.filter(peer => !peer.ownLink).map(peer => [peer.name, "workspace:*"]));
   // A JSON object is also valid YAML.
   writeFileSync(join(root, workspaceFile), JSON.stringify({
     packages: dirs,
     overrides,
     allowBuilds,
-    linkWorkspacePackages: false,
+    linkWorkspacePackages: peers.length > 0,
     verifyDepsBeforeRun: false,
     disallowWorkspaceCycles: true,
     engineStrict: true,
@@ -96,6 +111,7 @@ function config(root: string, manifest: Manifest, dirs: string[], overrides = ma
   writeJson(join(root, "package.json"), {
     private: true,
     engines: { node: manifest.node, pnpm: manifest.pnpm },
+    ...(Object.keys(dependencies).length ? { dependencies } : {}),
   });
 }
 
@@ -136,15 +152,23 @@ function workspacePackages(root: string, manifest: Manifest) {
   }
 
   for (const member of members.values()) {
-    for (const [dependency, spec] of dependencies(member.metadata)) {
-      const target = members.get(dependency);
-      if (!target && !spec.startsWith("workspace:")) continue;
-      required(target && spec.startsWith("workspace:") && !Object.hasOwn(manifest.overrides ?? {}, dependency),
-        `Explicit workspace dependency required for ${member.pkg.name} -> ${dependency}`);
-      const range = spec.slice("workspace:".length);
-      required(range === "*" || range === "^" || range === "~" || /^[~^]?\d/.test(range),
-        `Use a workspace version range for ${member.pkg.name} -> ${dependency}`);
-      member.local.set(dependency, target);
+    for (const [section, entries] of Object.entries({
+      dependencies: member.metadata.dependencies, devDependencies: member.metadata.devDependencies,
+      optionalDependencies: member.metadata.optionalDependencies, peerDependencies: member.metadata.peerDependencies,
+    })) {
+      for (const [dependency, spec] of Object.entries(entries ?? {})) {
+        const target = members.get(dependency);
+        const workspace = spec.startsWith("workspace:");
+        if (!target && !workspace) continue;
+        required(target && (workspace || section === "peerDependencies") &&
+          !Object.hasOwn(manifest.overrides ?? {}, dependency),
+          `Explicit workspace dependency required for ${member.pkg.name} -> ${dependency}`);
+        const range = workspace ? spec.slice("workspace:".length) : spec;
+        const shorthand = workspace && ["*", "^", "~"].includes(range);
+        required(shorthand || (semver.validRange(range) && semver.satisfies(target.metadata.version ?? "", range)),
+          `Incompatible local ${section === "peerDependencies" ? "peer dependency" : "workspace dependency"}: ${member.pkg.name} -> ${dependency}`);
+        member.local.set(dependency, target);
+      }
     }
   }
 
@@ -162,13 +186,44 @@ function workspacePackages(root: string, manifest: Manifest) {
   return [...ordered];
 }
 
+function installedPackage(path: string, name: string) {
+  return createRequire(join(path, "package.json")).resolve.paths(name)?.map(dir => join(dir, name))
+    .find(dir => lstatSync(dir, { throwIfNoEntry: false }));
+}
+
 function verifyLocalLinks(members: Member[]) {
   for (const member of members) {
     for (const [name, target] of member.local) {
-      const installed = join(member.path, "node_modules", name);
-      required(existsSync(installed) && realpathSync(installed) === target.path,
+      const installed = installedPackage(member.path, name);
+      required(installed && existsSync(installed) && realpathSync(installed) === target.path,
         `Expected local link missing: ${member.pkg.name} -> ${name}`);
     }
+  }
+}
+
+function lockedPackages(path: string) {
+  const data = parseYaml(readFileSync(path, "utf8"));
+  required(data && typeof data.importers === "object", "Invalid workspace lockfile.");
+  return Object.entries(data.packages ?? {}) as [string, { resolution?: { tarball?: string; integrity?: string } }][];
+}
+
+function verifySourceLock(path: string, manifest: Manifest) {
+  for (const [entry] of lockedPackages(path)) {
+    required(!manifest.packages.some(pkg => entry.replace(/^\//, "").startsWith(pkg.name + "@")),
+      "Source lock includes a registry or archive resolution for a local workspace package.");
+  }
+}
+
+function verifyConsumerLock(path: string, specs: Record<string, string>, workspaceNames: string[]) {
+  const packages = lockedPackages(path);
+  for (const [entry] of packages) {
+    const name = workspaceNames.find(name => entry.startsWith(name + "@"));
+    if (name) required(entry === name + "@" + specs[name], `Consumer lock substituted a local package: ${name}`);
+  }
+  for (const [name, spec] of Object.entries(specs)) {
+    const pinned = packages.find(([entry]) => entry === name + "@" + spec)?.[1].resolution;
+    const integrity = "sha512-" + createHash("sha512").update(readFileSync(resolve(dirname(path), spec.slice(5)))).digest("base64");
+    required(pinned?.tarball === spec && pinned.integrity === integrity, `Consumer lock does not pin the packed bytes: ${name}`);
   }
 }
 
@@ -262,7 +317,7 @@ class Workspace {
     required(prepared && prepared.root === this.root && prepared.manifest === fingerprint(manifest) &&
       prepared.revisions === fingerprint(revisions), "Prepared manifest or revision identity changed. Prepare a fresh workspace.");
     guardRootPaths(this.root);
-    for (const name of [workspaceFile, "package.json", ...(manifest.consumer_lockfile ? [consumerLock] : [])]) {
+    for (const name of preparedConfigs(manifest)) {
       const path = join(this.root, name);
       canonical(this.root, path, "file");
       required(digest(path) === prepared.configs[name], "Prepared configuration changed. Prepare a fresh workspace.");
@@ -327,6 +382,7 @@ class Workspace {
             await this.pnpm(["install", "--lockfile-only", "--ignore-scripts", "--no-frozen-lockfile"],
               this.root, "Dependency resolution");
             canonical(this.root, this.lockPath(), "file");
+            verifySourceLock(this.lockPath(), manifest);
             this.state.lock_sha256 = digest(this.lockPath());
           } catch (error) {
             rmSync(this.lockPath(), { force: true });
@@ -369,6 +425,7 @@ class Workspace {
 
     try {
       await this.step("build", "install", async () => {
+        verifySourceLock(this.lockPath(), this.state.manifest);
         await this.pnpm(["install", "--frozen-lockfile"], this.root, "Frozen install");
         this.requireLock();
       });
@@ -413,10 +470,19 @@ class Workspace {
         await this.step("test", test.id, async () => {
           this.requireBuild();
           verifyLocalLinks(members);
-          await withinDatabase(this.runner, this.root, backend, version, async env => {
-            await this.runner.run(executable, args, member.path, "Test command", { env });
-          });
-        }, definition(test.command, this.runner.timeout, test.package, backend, version, script));
+          const run = (runner: Runner, cwd: string) =>
+            withinDatabase(runner, runner.env.XPELL_INTEGRATION_WORKSPACE, backend, version, async env => {
+              await runner.run(executable, args, cwd, "Test command", { env });
+            });
+          if (test.output_dirs) {
+            try {
+              await inTestCopy(this.root, this.state.manifest, member.pkg, member.path,
+                test.output_dirs, this.state.build, this.runner, run);
+            } finally {
+              this.requireBuild();
+            }
+          } else await run(this.runner, member.path);
+        }, definition(test.command, this.runner.timeout, test.package, backend, version, script, test.output_dirs));
       } catch (error) {
         if (failure(error).interrupted) throw error;
         failed ??= failure(error);
@@ -486,6 +552,7 @@ class Workspace {
       canonical(this.root, packedLock, "file");
       this.state.pack_lock_sha256 = digest(packedLock);
       required(!replay || replay.sha256 === this.state.pack_lock_sha256, "Consumer replay lock SHA-256 mismatch.");
+      verifyConsumerLock(packedLock, tarballSpecs, members.map(member => member.pkg.name));
       this.state.consumer = { mode: replay ? "replay" : "fresh", lock: relative(this.root, packedLock) };
       await this.pnpm(["install", "--frozen-lockfile"], consumer, "Clean tarball install");
       required(digest(packedLock) === this.state.pack_lock_sha256, "Tarball install changed its lockfile.");
@@ -510,11 +577,24 @@ class Workspace {
       }
     });
     for (const member of packed) {
+      const browser = member.pkg.browser_smoke;
+      const command = [browser ? "chromium" : "node", "import", member.pkg.name, ...(browser ?? [])];
       await this.step("pack", "smoke/" + member.pkg.name, async () => {
+        if (browser) {
+          const assets = (this.state.manifest.browser_assets ?? [])
+            .map((asset, index) => ({ url: asset.url, file: join(this.root, browserAssetFile(index)) }));
+          const probe = JSON.stringify({ name: member.pkg.name, entries: browser, assets });
+          await this.runner.run("node", [fileURLToPath(new URL("./browser-smoke.js", import.meta.url)), probe],
+            consumer, "Packed browser entrypoint", {
+              env: { ...this.runner.env, XPELL_INTEGRATION_CHROMIUM: process.env.XPELL_INTEGRATION_CHROMIUM },
+            });
+          return;
+        }
         const installed = realpathSync(join(consumer, "node_modules", member.pkg.name));
         await this.runner.run("node", ["--input-type=module", "--eval", smokeEntrypoint, member.pkg.name, installed],
           consumer, "Packed package entrypoint");
-      }, definition(["node", "import", member.pkg.name], this.runner.timeout, member.pkg.name));
+      }, definition(command, this.runner.timeout, member.pkg.name, "none", undefined,
+        browser ? this.state.manifest.browser_assets?.map(asset => asset.url + " " + asset.sha256) : undefined));
     }
   }
 
@@ -589,9 +669,8 @@ export async function prepare(path: string, signal: AbortSignal) {
     }
     await workspace.step("prepare", "packages", () => {
       const members = workspacePackages(root, manifest);
-      config(root, manifest, members.map(member => relative(root, member.path)));
+      config(root, manifest, members.map(member => relative(root, member.path)), manifest.overrides, members);
     });
-    const configs = [workspaceFile, "package.json"];
     if (manifest.lockfile || manifest.consumer_lockfile) {
       await workspace.step("prepare", "lockfile", () => {
         for (const [pin, filename] of [[manifest.lockfile, lockFile], [manifest.consumer_lockfile, consumerLock]] as const) {
@@ -603,14 +682,20 @@ export async function prepare(path: string, signal: AbortSignal) {
           required(digest(destination) === pin.sha256, "Copied lockfile SHA-256 mismatch.");
         }
         workspace.state.lock_sha256 = manifest.lockfile?.sha256;
-        if (manifest.consumer_lockfile) configs.push(consumerLock);
       });
     }
     await workspace.step("prepare", "complete", () => {
       checkInterrupted(signal);
+      for (const [index, asset] of (manifest.browser_assets ?? []).entries()) {
+        const supplied = resolve(manifestDir, asset.path);
+        const destination = join(root, browserAssetFile(index));
+        required(digest(supplied) === asset.sha256, "Browser asset SHA-256 mismatch.");
+        copyFileSync(supplied, destination);
+        required(digest(destination) === asset.sha256, "Copied browser asset SHA-256 mismatch.");
+      }
       workspace.state.prepared = {
         root, manifest: fingerprint(manifest), revisions: fingerprint(workspace.state.revisions),
-        configs: Object.fromEntries(configs.map(name => [name, digest(join(root, name))])),
+        configs: Object.fromEntries(preparedConfigs(manifest).map(name => [name, digest(join(root, name))])),
         sources: verifySourceLinks(root, manifest),
       };
     });

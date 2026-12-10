@@ -17,6 +17,7 @@ export interface Package {
   name: string;
   build?: string;
   pack?: boolean;
+  browser_smoke?: string[];
 }
 
 export type Database = "none" | "sqlite" | "postgresql";
@@ -27,11 +28,16 @@ export interface Test {
   command: ["node" | "pnpm", ...string[]];
   database?: Database;
   database_version?: string;
+  output_dirs?: string[];
 }
 
 interface LockedFile {
   path: string;
   sha256: string;
+}
+
+export interface BrowserAsset extends LockedFile {
+  url: string;
 }
 
 export interface Manifest {
@@ -44,6 +50,7 @@ export interface Manifest {
   tests?: Test[];
   lockfile?: LockedFile;
   consumer_lockfile?: LockedFile & { tarballs: Record<string, string> };
+  browser_assets?: BrowserAsset[];
   overrides?: Record<string, string>;
   allow_builds?: string[];
   postgresql?: string;
@@ -55,6 +62,7 @@ const name = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
 const version = /^\d+\.\d+\.\d+$/;
 const sha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 export const sha256 = /^[a-f0-9]{64}$/;
+export const browserAssetFile = (index: number) => `.browser-asset-${index}`;
 
 export function readJson(path: string) {
   return JSON.parse(readFileSync(path, "utf8"));
@@ -66,6 +74,14 @@ function requireValue(valid: unknown, field: string): asserts valid {
 
 function matches(value: unknown, pattern: RegExp) {
   return typeof value === "string" && pattern.test(value);
+}
+
+function parsedUrl(value: unknown) {
+  try {
+    return typeof value === "string" ? new URL(value) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function safePath(path: unknown, allowRoot = false): boolean {
@@ -124,6 +140,12 @@ export function validateManifest(value: unknown): Manifest {
     requireValue(manifest.sources.some(source => source.id === pkg.source), "package source");
     requireValue(pkg.build === undefined || matches(pkg.build, /^[a-zA-Z0-9][a-zA-Z0-9:._-]*$/), "package build");
     requireValue(pkg.pack === undefined || typeof pkg.pack === "boolean", "package pack");
+    if (pkg.browser_smoke !== undefined) {
+      requireValue(pkg.pack && Array.isArray(pkg.browser_smoke) && pkg.browser_smoke.length &&
+        pkg.browser_smoke.every(entry => typeof entry === "string" &&
+          (entry === "." || (entry.startsWith("./") && safePath(entry.slice(2))))), "package browser_smoke");
+      unique(pkg.browser_smoke, "browser entrypoint");
+    }
   }
   unique(manifest.packages.map(pkg => pkg.name), "package name");
   unique(manifest.packages.map(pkg => pathKey(`${pkg.source}/${pkg.path}`)), "package path");
@@ -151,6 +173,17 @@ export function validateManifest(value: unknown): Manifest {
       packed.length === Object.keys(tarballs).length && packed.length &&
       packed.every(pkg => Object.hasOwn(tarballs, pkg.name) && matches(tarballs[pkg.name], sha256)), "consumer_lockfile tarballs");
   }
+  if (manifest.browser_assets !== undefined) {
+    requireValue(Array.isArray(manifest.browser_assets) && manifest.packages.some(pkg => pkg.browser_smoke), "browser_assets");
+    for (const asset of manifest.browser_assets) {
+      requireValue(typeof asset?.path === "string" && asset.path.length && matches(asset.sha256, sha256),
+        "browser asset path/digest");
+      const url = parsedUrl(asset.url);
+      requireValue(url && url.protocol === "https:" && url.href === asset.url && !url.username && !url.password && !url.hash,
+        "browser asset URL");
+    }
+    unique(manifest.browser_assets.map(asset => asset.url), "browser asset URL");
+  }
   if (manifest.allow_builds !== undefined) {
     requireValue(Array.isArray(manifest.allow_builds) &&
       manifest.allow_builds.every(value => matches(value, name)), "allow_builds");
@@ -175,6 +208,12 @@ export function validateManifest(value: unknown): Manifest {
     requireValue(test.database !== "postgresql" || manifest.postgresql, "postgresql version for test");
     requireValue(test.database_version === undefined || (test.database === "sqlite" &&
       matches(test.database_version, version)), "SQLite test database_version");
+    if (test.output_dirs !== undefined) {
+      requireValue(Array.isArray(test.output_dirs) && test.output_dirs.length && test.output_dirs.every(path =>
+        safePath(path) && !path.split("/").some(part => ["node_modules", "package.json", "pnpm-lock.yaml",
+          "pnpm-workspace.yaml", "pnpmfile.cjs"].includes(pathKey(part)))), "test output_dirs");
+      unique(test.output_dirs.map(pathKey), "test output directory");
+    }
   }
   unique((manifest.tests ?? []).map(test => test.id), "test id");
   return manifest;

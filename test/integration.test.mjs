@@ -9,6 +9,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse, stringify } from "yaml";
 import { compare, definition, execution, pnpmScript } from "../dist/integration/evidence.js";
 import { Runner, withinDatabase } from "../dist/integration/runner.js";
 
@@ -278,7 +279,7 @@ test("consumer lock replays exact archives and imports the installed entrypoint"
     ...consumer_lockfile, path: wrongLock, sha256: sha(wrongLock),
   } });
   f.build(wrong);
-  f.run(["pack", wrong], 1, /Clean tarball install failed/);
+  f.run(["pack", wrong], 1, /Consumer lock does not pin the packed bytes/);
 
   fs.writeFileSync(path.join(f.checkout, "entry.mjs"), "throw new Error('test payload must stay private');");
   const ref = f.commit();
@@ -387,4 +388,109 @@ test("real PostgreSQL 17.12 is socket-only and shuts down after interruption",
     }), error => error.interrupted && !error.cleanup);
     assert.ok(socket);
     assert.equal(fs.existsSync(path.dirname(socket)), false);
+  });
+
+test("semver peers link to compatible local packages and reject an incompatible release or registry lock", t => {
+  const f = fixture(t);
+  for (const name of ["mixed-peer", "peer-only"]) {
+    const dir = path.join(f.checkout, name);
+    fs.mkdirSync(dir);
+    writeJson(path.join(dir, "package.json"), {
+      name, version: "1.0.0", type: "module", exports: "./entry.mjs",
+      peerDependencies: { "integration-fixture": "^1.0.0" },
+      ...(name === "mixed-peer" ? { devDependencies: { "integration-fixture": "workspace:*" } } : {}),
+    });
+    fs.writeFileSync(path.join(dir, "entry.mjs"),
+      "import {verified} from 'integration-fixture'; if (!verified) throw Error('expected local fixture');");
+  }
+  const manifest = structuredClone(f.manifest);
+  const useCommit = () => {
+    const ref = f.commit();
+    Object.assign(manifest.sources[0], { ref, sha: ref });
+  };
+  useCommit();
+  for (const name of ["mixed-peer", "peer-only"]) manifest.packages.push({ name, path: name, source: "source", pack: true });
+  const root = f.prepare(manifest);
+  f.build(root);
+  f.run(["pack", root]);
+  for (const name of ["mixed-peer", "peer-only"]) assert.equal(check(root, "pack", "smoke/" + name).status, "passed");
+
+  const lock = path.join(root, "pnpm-lock.yaml");
+  const invalid = parse(fs.readFileSync(lock, "utf8"));
+  invalid.packages = { ...invalid.packages, "integration-fixture@1.0.0": { resolution: { integrity: "sha512-placeholder" } } };
+  const foreign = path.join(f.temp, "foreign-lock.yaml");
+  fs.writeFileSync(foreign, stringify(invalid));
+  const withForeign = f.prepare({ ...manifest, lockfile: { path: foreign, sha256: sha(foreign) } });
+  f.run(["build", withForeign], 1, /registry or archive resolution/);
+
+  const file = path.join(f.checkout, "mixed-peer", "package.json");
+  writeJson(file, { ...json(file), peerDependencies: { "integration-fixture": "^2.0.0" } });
+  useCommit();
+  f.prepare(manifest, 1, /Incompatible local peer dependency.*mixed-peer.*integration-fixture/);
+});
+
+test("isolated rebuilds preserve the build for later tests and reject unexpected source or lock changes", t => {
+  const f = fixture(t);
+  const inline = (id, command, isolated = true) => ({
+    ...f.manifest.tests[0], id, command: ["node", "-e", command], ...(isolated ? { output_dirs: ["dist"] } : {}),
+  });
+  const manifest = {
+    ...f.manifest, tests: [
+      inline("rebuild", 'require("fs").writeFileSync("dist/entry.mjs", "export const rebuilt = true")'),
+      inline("source-change", 'require("fs").writeFileSync("entry.mjs", "source changed")'),
+      inline("lock-change", 'require("fs").appendFileSync(process.env.XPELL_INTEGRATION_WORKSPACE + "/pnpm-lock.yaml", "\\n")'),
+      inline("next-check", 'import("./dist/entry.mjs").then(({verified})=>process.exit(verified?0:1))', false),
+    ],
+  };
+  const root = f.prepare(manifest);
+  f.build(root);
+  f.run(["test", root], 1, /outside output_dirs/);
+  assert.equal(check(root, "test", "rebuild").status, "passed");
+  assert.match(check(root, "test", "source-change").detail, /outside output_dirs/);
+  assert.match(check(root, "test", "lock-change").detail, /configuration or lock/);
+  assert.equal(check(root, "test", "next-check").status, "passed");
+  f.run(["pack", root]);
+});
+
+const browserAvailable = process.env.XPELL_INTEGRATION_CHROMIUM ||
+  ["chromium", "chromium-browser", "google-chrome"].some(name => spawnSync(name, ["--version"]).status === 0);
+
+test("Chromium loads installed JS and CSS with frozen replay and fails unresolved or unapproved imports",
+  { skip: !browserAvailable && "Set XPELL_INTEGRATION_CHROMIUM for browser tests" }, t => {
+    const f = fixture(t);
+    const file = path.join(f.checkout, "package.json");
+    writeJson(file, { ...json(file), exports: { ".": "./dist/entry.mjs", "./style.css": "./style.css" },
+      files: ["dist", "style.css"] });
+    fs.writeFileSync(path.join(f.checkout, "style.css"), "body { color: rgb(0, 128, 0) }");
+    fs.writeFileSync(path.join(f.checkout, "entry.mjs"),
+      'import "../style.css"; if (!document.body) throw Error("browser required");');
+    const ref = f.commit();
+    const manifest = {
+      ...f.manifest,
+      sources: [{ ...f.manifest.sources[0], ref, sha: ref }],
+      packages: [{ ...f.manifest.packages[0], browser_smoke: [".", "./style.css"] }],
+    };
+    const root = f.prepare(manifest);
+    f.build(root);
+    f.run(["pack", root]);
+    const fresh = report(root);
+    const consumer_lockfile = {
+      path: path.join(root, fresh.consumer.lock), sha256: fresh.pack_lock_sha256,
+      tarballs: { "integration-fixture": fresh.tarballs["integration-fixture"].sha256 },
+    };
+    const replay = f.prepare({ ...manifest, consumer_lockfile });
+    f.build(replay);
+    f.run(["pack", replay]);
+    assert.equal(report(replay).consumer.mode, "replay");
+
+    const missing = f.prepare({ ...manifest, consumer_lockfile,
+      packages: [{ ...manifest.packages[0], browser_smoke: ["./missing"] }] });
+    f.build(missing);
+    f.run(["pack", missing], 1, /Packed browser entrypoint failed/);
+
+    fs.writeFileSync(path.join(f.checkout, "entry.mjs"), 'fetch("https://unexpected.invalid/check").catch(()=>{});');
+    const later = f.commit();
+    const unexpected = f.prepare({ ...manifest, sources: [{ ...manifest.sources[0], ref: later, sha: later }] });
+    f.build(unexpected);
+    f.run(["pack", unexpected], 1, /Packed browser entrypoint failed/);
   });

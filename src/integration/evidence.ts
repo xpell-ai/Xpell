@@ -50,9 +50,9 @@ export function latestSteps(steps: Step[]) {
 
 export function definition(
   command: string[], timeout: number, pkg?: string, backend: Database = "none", version?: string,
-  script?: string | (string | undefined)[],
+  script?: string | (string | undefined)[], output_dirs?: string[],
 ): Check {
-  return { package: pkg, executable: command[0], definition_sha256: fingerprint({ command, script }),
+  return { package: pkg, executable: command[0], definition_sha256: fingerprint({ command, script, output_dirs }),
     pnpm_script_resolved: command[0] === "pnpm" ? script !== undefined : undefined,
     timeout_ms: timeout, database: { backend, version } };
 }
