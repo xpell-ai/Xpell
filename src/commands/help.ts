@@ -4,6 +4,7 @@ Xpell.ai CLI
 
 Usage:
   xpell create <project-name> [options]
+  xpell integration --help
 
 Options:
   --client   Create client-only (Xpell-UI) project  [default for now]

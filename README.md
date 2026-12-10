@@ -128,3 +128,91 @@ Author: Tamir Fridman
 Email: fridman.tamir@gmail.com  
 First Release: 11/10/2025  
 © Aime Technologies, 2022–Present
+
+## Integration workspace
+
+Use `xpell integration` to build and test several Git checkouts together before merging.
+The runner supports Linux and macOS. Select the exact Node and pnpm versions in
+the manifest on `PATH` before invoking the CLI. Git 2.36+ and `tar` are required.
+Native dependencies may also require a platform compiler, Python and package
+headers. The CLI's existing `create` command keeps its own runtime requirements.
+
+The [public baseline](examples/integration-baseline.json) expects sibling Git
+checkouts named `xpell-core` and `xnode-core` beside the Xpell CLI checkout. Make
+the manifest's pinned objects available in those checkouts. From the Xpell CLI
+checkout, after installing the CLI dependencies and running its build:
+
+```sh
+workspace=$(node dist/bin.js integration prepare examples/integration-baseline.json)
+node dist/bin.js integration build "$workspace"
+node dist/bin.js integration test "$workspace"
+node dist/bin.js integration pack "$workspace"
+node dist/bin.js integration report "$workspace"
+```
+
+`prepare` prints the new workspace path. It exports the committed Git trees
+into a fresh private directory under the system temporary directory. It
+resolves refs to commits, checks any supplied SHA, ignores uncommitted files,
+and writes a pnpm workspace with only the specified packages. Use
+`sources[].exclude` for tracked paths that should be omitted from the export,
+such as a machine-specific documentation symlink. The original checkouts
+stay available for normal development. Fetch refs or commits into your source
+checkouts before preparing a workspace.
+
+### Write a manifest
+
+| Field | Meaning |
+| --- | --- |
+| `schema`, `profile` | Schema `1` and either `baseline` or `candidate`. |
+| `node`, `pnpm` | Exact toolchain versions. |
+| `sources` | Each entry has an `id`, local `checkout` resolved relative to the manifest, Git `ref`, and destination `path` in the workspace. Add expected `sha` to pin a moving ref. An optional `exclude` array omits specific tracked paths. |
+| `packages` | Each entry names its `source` ID, package `path` inside that source (`.` for the root), and npm `name`. Set `build` to an existing script name and `pack` to `true` for packages to pack. |
+| `lockfile` | Path relative to the manifest plus exact `sha256`. Use the same workspace package paths and settings as the lock. |
+| `overrides`, `allow_builds` | Optional exact registry dependency overrides and a list of dependencies allowed to run install builds. |
+| `tests` | Entries have an `id`, npm `package` name, and an argument array beginning with `node` or `pnpm`. Optional `database` accepts `none`, `sqlite`, or `postgresql`. |
+| `postgresql` | Exact native server version for PostgreSQL tests. |
+
+Use `workspace:*` or an explicit `workspace:` version range for dependencies
+that must resolve locally. The runner checks that the target package is present,
+orders dependency builds before consumers, and verifies installed links.
+Use package names consistently across a baseline and candidate so report
+comparison can match the same checks.
+
+For a new dependency graph, omit `lockfile`, prepare a new workspace, then run
+`xpell integration lock "$workspace"` once. Keep the generated
+`pnpm-lock.yaml` and its SHA-256 with the manifest. `build` requires the pinned
+lock and uses a frozen install. A newly resolved lock represents a new
+dependency graph and should be recorded as such when comparing
+with historical results.
+
+`test` runs each command from its package. SQLite tests receive
+`XPELL_INTEGRATION_SQLITE` pointing to a fresh disposable database path.
+PostgreSQL tests need `initdb`, `pg_ctl`, and `postgres` on `PATH` or in
+the directory specified by `XPELL_INTEGRATION_PG_BIN`. The runner starts a
+fresh cluster with a private Unix socket and supplies `PGHOST`, `PGPORT`,
+`PGUSER`, and `PGDATABASE`. Run as a non-root user so `initdb` can start.
+For a suite with its own isolated database launcher, use `database: "none"`
+and run the owning suite. Use trusted repository scripts with synthetic data.
+
+`pack` uses `pnpm pack`, records SHA-256 for each tarball, and resolves a
+separate lock for an empty consumer workspace. It then performs a frozen
+install from the tarballs and verifies package metadata and local dependency
+resolution. Select transitive workspace runtime dependencies for packing too.
+Tarballs and the consumer lock are under `artifacts/`.
+
+`report` writes `report.json` and `report.md` in the workspace. Run
+`xpell integration report "$candidate" "$baseline"` to compare check outcomes.
+A candidate command failure after a comparable baseline pass warrants
+investigation. A failure in both runs needs diagnosis before attributing it
+to a specific cause. Reports record steps, exit status and blocked or missing
+prerequisites without storing child process output. Treat private workspace
+manifests, sources, artifacts, and reports as private. Remove the disposable
+workspace after retaining the required evidence.
+
+### Future CI integration
+
+A GitHub Actions job can fetch the declared source revisions, install the
+pinned tools, and run the same stages on Linux and macOS. Use only a frozen
+reviewed lock for qualification. Collect the reports and package hashes in
+access-appropriate storage even if a stage fails. Use the selected suite's
+isolated database prerequisites and keep protected inputs in a private runner.
