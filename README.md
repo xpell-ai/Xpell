@@ -166,17 +166,22 @@ checkouts before preparing a workspace.
 | `schema`, `profile` | Schema `1` and either `baseline` or `candidate`. |
 | `node`, `pnpm` | Exact toolchain versions. |
 | `sources` | Each entry has an `id`, local `checkout` resolved relative to the manifest, Git `ref`, and destination `path` in the workspace. Add expected `sha` to pin a moving ref. An optional `exclude` array omits specific tracked paths. |
-| `packages` | Each entry names its `source` ID, package `path` inside that source (`.` for the root), and npm `name`. Set `build` to an existing script name and `pack` to `true` for packages to pack. |
+| `packages` | Each entry names its `source` ID, package `path` inside that source (`.` for the root), and npm `name`. Set `build` to an existing script name and `pack` to `true` for packages to pack. For browser packages, set `browser_smoke` to the entrypoints Chromium should load, such as `[".", "./theme.css"]`. |
 | `lockfile` | Path relative to the manifest plus exact `sha256`. Use the same workspace package paths and settings as the lock. |
 | `consumer_lockfile` | Optional pinned replay with a manifest-relative `path`, the lock's `sha256`, and `tarballs` mapping each packed package name to its archive SHA-256. |
+| `browser_assets` | Optional offline fixtures for Chromium smoke checks. Each entry pairs an exact HTTPS `url` with a manifest-relative file `path` and `sha256`. |
 | `overrides`, `allow_builds` | Optional exact registry dependency overrides and a list of dependencies allowed to run install builds. |
-| `tests` | Entries have an `id`, npm `package` name, and an argument array beginning with `node` or `pnpm`. Optional `database` accepts `none`, `sqlite`, or `postgresql`. Set `database_version` for a SQLite test that verifies its own driver version. |
+| `tests` | Entries have an `id`, npm `package` name, and an argument array beginning with `node` or `pnpm`. Set `output_dirs` to run a rebuilding suite in a disposable copy and declare its package-relative output directories. Optional `database` accepts `none`, `sqlite`, or `postgresql`. Set `database_version` for a SQLite test that verifies its own driver version. |
 | `postgresql` | Exact native server version for PostgreSQL tests. |
 | `timeout_ms` | Optional per-command deadline from 100 to 86,400,000 ms. The default is 600,000 ms. |
 
 Use `workspace:*` or an explicit `workspace:` version range for dependencies
 that must resolve locally. The runner checks that the target package is present,
 orders dependency builds before consumers, and verifies installed links.
+Semver peer dependencies on a selected package are checked against the
+local package version, including when the same dependency is declared with
+`workspace:*` for development. The source lock must resolve selected
+packages from the workspace. The clean consumer lock must pin their tarballs.
 Use package names consistently across a baseline and candidate so report
 comparison can match the same checks.
 
@@ -206,13 +211,23 @@ fresh cluster with a private Unix socket and supplies `PGHOST`, `PGPORT`,
 `PGUSER`, and `PGDATABASE`. Run as a non-root user so `initdb` can start.
 For a suite with its own isolated database launcher, use `database: "none"`
 and run the owning suite. Use trusted repository scripts with synthetic data.
+For a suite that rebuilds, declare its generated paths in `output_dirs`,
+for example `["dist", "dist-tests"]`. The runner verifies the copy
+against the build, allows changes within those output directories, and
+checks the source, lock, configuration, and installed dependencies before
+discarding the copy. Later tests and pack continue to use the verified build.
 On timeout, SIGINT, or SIGTERM, the runner stops the active subprocess group
 and cleans up its database. Reports retain command and cleanup errors
 independently.
 
 `pack` hashes the tarballs, installs them with a frozen consumer lock, verifies
 local dependency resolution, and imports each package's resolved entrypoint
-from the clean Node consumer. Select transitive workspace runtime dependencies
+from the clean consumer. It uses Node by default. For `browser_smoke`,
+install Chromium on `PATH` or set `XPELL_INTEGRATION_CHROMIUM` to its
+executable. The browser check bundles the selected installed entrypoints and
+loads the JavaScript and CSS in Chromium. Chromium receives only the bundle
+and declared, digest-verified fixtures. Undeclared requests and failed
+imports fail the check. Select transitive workspace runtime dependencies
 for packing too. The default mode resolves a fresh consumer lock. To replay it,
 take the lock path and archive hashes from `report.json`, keep the lock under
 `artifacts/` with your manifest, and set `consumer_lockfile` in a new workspace.
