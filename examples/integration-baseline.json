@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "profile": "baseline",
+  "node": "22.23.1",
+  "pnpm": "11.25.0",
+  "lockfile": {
+    "path": "integration-baseline.pnpm-lock.yaml",
+    "sha256": "8e99d4f79dec2a4a4dc2314897ffdce29da6d72811a33232f08f489fad7e5589"
+  },
+  "allow_builds": ["esbuild"],
+  "sources": [
+    {
+      "id": "core",
+      "checkout": "../../xpell-core",
+      "ref": "d6fb2be5c19be922a89b0fd81b5b697c0074758b",
+      "sha": "d6fb2be5c19be922a89b0fd81b5b697c0074758b",
+      "path": "packages/core",
+      "exclude": ["docs/skills"]
+    },
+    {
+      "id": "node-core",
+      "checkout": "../../xnode-core",
+      "ref": "f0235e988f79f6cfa7180c63175df16ced3656a2",
+      "sha": "f0235e988f79f6cfa7180c63175df16ced3656a2",
+      "path": "packages/node-core"
+    }
+  ],
+  "packages": [
+    { "name": "@xpell/node-core", "source": "node-core", "path": ".", "build": "build", "pack": true },
+    { "name": "@xpell/core", "source": "core", "path": ".", "build": "build", "pack": true }
+  ],
+  "tests": [
+    { "id": "core-tests", "package": "@xpell/core", "command": ["pnpm", "run", "test"] }
+  ]
+}
