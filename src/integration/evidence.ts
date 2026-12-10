@@ -25,6 +25,7 @@ export interface Check {
   package?: string;
   executable: string;
   definition_sha256: string;
+  pnpm_script_resolved?: boolean;
   timeout_ms: number;
   database: { backend: Database; version?: string };
 }
@@ -48,16 +49,37 @@ export function latestSteps(steps: Step[]) {
 }
 
 export function definition(
-  command: string[], timeout: number, pkg?: string, backend: Database = "none", version?: string, script?: string,
+  command: string[], timeout: number, pkg?: string, backend: Database = "none", version?: string,
+  script?: string | (string | undefined)[],
 ): Check {
   return { package: pkg, executable: command[0], definition_sha256: fingerprint({ command, script }),
+    pnpm_script_resolved: command[0] === "pnpm" ? script !== undefined : undefined,
     timeout_ms: timeout, database: { backend, version } };
+}
+
+export function pnpmScript(args: string[], scripts: Record<string, string> = {}) {
+  const [verb, ...params] = args;
+  const [name, ...scriptArgs] = verb === "test" ? ["test", ...params] : params;
+  if (!["test", "run", "run-script"].includes(verb) || !/^[a-zA-Z0-9][a-zA-Z0-9:._-]*$/.test(name ?? "")) {
+    return undefined;
+  }
+  // Options before "--" can change pnpm's target directory or package selection.
+  const separator = scriptArgs.indexOf("--");
+  const options = separator < 0 ? scriptArgs : scriptArgs.slice(0, separator);
+  if (options.some(arg => arg.startsWith("-")) || !Object.hasOwn(scripts, name) || typeof scripts[name] !== "string") {
+    return undefined;
+  }
+  return [scripts[name], scripts["pre" + name], scripts["post" + name]];
 }
 
 export function compare(step: Step, baseline: Step | undefined, comparisonRequested: boolean) {
   if (step.status === "failed" && step.kind !== "command") return `${step.kind} blocker`;
   if (!comparisonRequested || !step.check) return undefined;
   if (!baseline) return "baseline result unavailable";
+  if (step.stage === "test" && step.check.executable === "pnpm" &&
+    baseline.check?.executable === "pnpm" && (!step.check.pnpm_script_resolved || !baseline.check.pnpm_script_resolved)) {
+    return "incomparable: pnpm script definition unavailable";
+  }
   if (!baseline.check || fingerprint(step.check) !== fingerprint(baseline.check)) {
     return "incomparable: check definition differs";
   }

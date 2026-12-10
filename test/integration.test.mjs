@@ -9,7 +9,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { compare, definition, execution } from "../dist/integration/evidence.js";
+import { compare, definition, execution, pnpmScript } from "../dist/integration/evidence.js";
 import { Runner, withinDatabase } from "../dist/integration/runner.js";
 
 const cli = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
@@ -96,6 +96,50 @@ test("only matching execution-time definitions and environments can be compared"
   }
   const unknownSQLite = definition(["node", "smoke.mjs"], 1_000, "fixture", "sqlite");
   assert.match(compare({ ...fail, check: unknownSQLite }, { ...pass, check: unknownSQLite }, true), /version unavailable/);
+  const scripts = { test: "node smoke.mjs", pretest: "node setup.mjs" };
+  assert.deepEqual(pnpmScript(["run-script", "test", "--", "--option"], scripts),
+    ["node smoke.mjs", "node setup.mjs", undefined]);
+  assert.equal(pnpmScript(["run", "test", "--filter", "other"], scripts), undefined);
+  const pnpm = definition(["pnpm", "test"], 1_000, "fixture");
+  const { pnpm_script_resolved, ...legacyPnpm } = pnpm;
+  assert.match(compare({ ...fail, check: legacyPnpm }, { ...pass, check: legacyPnpm }, true), /script definition unavailable/);
+});
+
+test("pnpm test compares matching package scripts and separates changed or unresolved scripts", t => {
+  const f = fixture(t);
+  const packageJson = path.join(f.checkout, "package.json");
+  const scenario = path.join(f.checkout, "scenario.mjs");
+  const metadata = json(packageJson);
+  const stableScript = "node scenario.mjs";
+  const tests = [
+    { ...f.manifest.tests[0], command: ["pnpm", "test"] },
+    { ...f.manifest.tests[0], id: "with-options", command: ["pnpm", "--silent", "test"] },
+  ];
+  function prepareRevision(profile, script, status) {
+    writeJson(packageJson, { ...metadata, scripts: { ...metadata.scripts, test: script } });
+    fs.writeFileSync(scenario, `process.exit(${status})\n`);
+    const ref = f.commit();
+    const root = f.prepare({ ...f.manifest, profile, tests, sources: [{ ...f.manifest.sources[0], ref, sha: ref }] });
+    f.build(root);
+    return root;
+  }
+  const baseline = prepareRevision("baseline", stableScript, 0);
+  f.run(["test", baseline]);
+
+  const changed = prepareRevision("candidate", 'node -e "process.exit(7)"', 0);
+  f.run(["test", changed], 1, /Test command failed/);
+  f.run(["report", changed, baseline]);
+  assert.equal(check(changed, "test", "example").comparison, "incomparable: check definition differs");
+  assert.notEqual(check(changed, "test", "example").check.definition_sha256,
+    check(baseline, "test", "example").check.definition_sha256);
+  assert.equal(check(changed, "test", "with-options").comparison, "incomparable: pnpm script definition unavailable");
+
+  const matching = prepareRevision("candidate", stableScript, 7);
+  f.run(["test", matching], 1, /Test command failed/);
+  f.run(["report", matching, baseline]);
+  assert.equal(check(matching, "test", "example").comparison, "candidate failure after baseline pass");
+  assert.equal(check(matching, "test", "example").check.definition_sha256,
+    check(baseline, "test", "example").check.definition_sha256);
 });
 
 test("CLI records checks, keeps the rendering host out of attempts, and shows intended source and lock deltas", t => {
@@ -200,6 +244,25 @@ test("consumer lock replays exact archives and imports the installed entrypoint"
   f.run(["pack", second]);
   assert.equal(report(second).consumer.mode, "replay");
   assert.equal(report(second).pack_lock_sha256, consumer_lockfile.sha256);
+  const replayed = report(second);
+  const priorArchive = replayed.tarballs["integration-fixture"];
+  assert.match(fs.readFileSync(path.join(second, "report.md"), "utf8"), /Consumer lock mode: pinned replay/);
+  fs.appendFileSync(path.join(second, "pnpm-workspace.yaml"), "\n");
+  f.run(["pack", second], 1, /configuration changed/);
+  for (const render of [false, true]) {
+    if (render) f.run(["report", second]);
+    const blocked = report(second);
+    assert.deepEqual(blocked.steps.filter(step => step.stage === "pack").map(step => [step.id, step.status]),
+      [["inputs", "failed"]]);
+    assert.ok(blocked.attempts.some(step => step.stage === "pack" && step.id === "complete" && step.status === "passed"));
+    for (const field of ["pack_lock_sha256", "consumer", "tarballs"]) assert.ok(!Object.hasOwn(blocked, field), field);
+    const markdown = fs.readFileSync(path.join(second, "report.md"), "utf8");
+    assert.match(markdown, /Tarball install lock SHA-256: unavailable/);
+    assert.doesNotMatch(markdown, /Consumer lock mode:|integration-fixture.*sha256/);
+    assert.ok(!markdown.includes(priorArchive.sha256));
+    assert.ok(!markdown.includes(replayed.pack_lock_sha256));
+  }
+  assert.ok(fs.existsSync(path.join(second, priorArchive.file)));
 
   const incorrect = "0".repeat(64);
   f.prepare({ ...f.manifest, consumer_lockfile: { ...consumer_lockfile, sha256: incorrect } }, 1, /SHA-256 mismatch/);

@@ -6,7 +6,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { compare, definition, execution, latestSteps, sourceDeltas, type Check, type Execution, type Stage, type Step } from "./evidence.js";
+import { compare, definition, execution, latestSteps, pnpmScript, sourceDeltas,
+  type Check, type Execution, type Stage, type Step } from "./evidence.js";
 import { isWithin, Manifest, Package, packagePath, pathKey, readJson, readManifest, validateManifest } from "./manifest.js";
 import { canonical, clearGenerated, digest, fingerprint, generatedPaths, guardRootPaths, installedFingerprint, required,
   verifySourceLinks, type Inventory } from "./provenance.js";
@@ -305,6 +306,12 @@ class Workspace {
 
     try {
       this.state = readWorkspaceState(this.root);
+      if (stage === "pack") {
+        this.state.tarballs = undefined;
+        this.state.pack_lock_sha256 = undefined;
+        this.state.consumer = undefined;
+        this.save();
+      }
       const { manifest } = this.state;
       let members: Member[];
       let current: ReturnType<Workspace["requirePrepared"]>;
@@ -399,7 +406,7 @@ class Workspace {
     for (const test of tests) {
       const member = members.find(item => item.pkg.name === test.package);
       const [executable, ...args] = test.command;
-      const script = executable === "pnpm" && args[0] === "run" ? member.metadata.scripts?.[args[1]] : undefined;
+      const script = executable === "pnpm" ? pnpmScript(args, member.metadata.scripts ?? {}) : undefined;
       const backend = test.database ?? "none";
       const version = backend === "postgresql" ? this.state.manifest.postgresql : test.database_version;
       try {
@@ -421,9 +428,6 @@ class Workspace {
   async pack(members: Member[]) {
     const packed = members.filter(member => member.pkg.pack);
     const base = join(this.root, "artifacts");
-    this.state.tarballs = undefined;
-    this.state.pack_lock_sha256 = undefined;
-    this.state.consumer = undefined;
     await this.step("pack", "prepare", () => {
       required(packed.length, "No packages selected for packing.");
       for (const member of packed) {
@@ -515,10 +519,12 @@ class Workspace {
   }
 
   report(baseline?: State) {
-    const { manifest, revisions, lock_sha256, pack_lock_sha256, tarballs, consumer } = this.state;
+    const { manifest, revisions, lock_sha256 } = this.state;
     required(!baseline || baseline.manifest.profile === "baseline", "Comparison requires a baseline workspace.");
     const current = latestSteps(this.state.steps);
     const previous = latestSteps(baseline?.steps ?? []);
+    const { pack_lock_sha256, tarballs, consumer } = current.get("pack/complete")?.status === "passed" ? this.state : {};
+    const baselinePackLock = previous.get("pack/complete")?.status === "passed" ? baseline?.pack_lock_sha256 : undefined;
     const steps = Array.from(current.entries(), ([id, step]) => ({
       ...step, comparison: compare(step, previous.get(id), Boolean(baseline)),
     }));
@@ -527,7 +533,7 @@ class Workspace {
       lock_sha256: baseline.lock_sha256,
       source_deltas: sourceDeltas(manifest, revisions, baseline.manifest, baseline.revisions),
       source_lock_changed: lock_sha256 !== baseline.lock_sha256,
-      consumer_lock_changed: pack_lock_sha256 !== baseline.pack_lock_sha256,
+      consumer_lock_changed: pack_lock_sha256 !== baselinePackLock,
     };
     const data = { schema: 2, profile: manifest.profile, node: manifest.node, pnpm: manifest.pnpm,
       postgresql: manifest.postgresql, revisions, lock_sha256, pack_lock_sha256, tarballs, consumer,
@@ -544,7 +550,7 @@ class Workspace {
       "", `Workspace lock SHA-256: ${lock_sha256 ?? "unavailable"}`,
       ...(compared_to ? [
         `Baseline workspace lock SHA-256: ${compared_to.lock_sha256 ?? "unavailable"}`,
-        `Baseline consumer lock SHA-256: ${baseline.pack_lock_sha256 ?? "unavailable"}`,
+        `Baseline consumer lock SHA-256: ${baselinePackLock ?? "unavailable"}`,
         ...compared_to.source_deltas.map(source => `- Source delta ${source.id}: ${source.from ?? "absent"} → ${source.to ?? "absent"}`),
       ] : []),
       `Tarball install lock SHA-256: ${pack_lock_sha256 ?? "unavailable"}`,

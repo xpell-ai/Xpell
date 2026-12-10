@@ -222,8 +222,13 @@ Replay requires the same tarball bytes and uses the supplied lock as-is.
 `xpell integration report "$candidate" "$baseline"` to compare check outcomes.
 Each attempt records its execution environment, check definition digest,
 and database selection. Comparisons require matching check and environment
-evidence, including a database version for SQLite or PostgreSQL. Source and
-lock changes are shown separately so planned changes can be compared.
+evidence, including a database version for SQLite or PostgreSQL. For pnpm
+tests, the report can compare `pnpm test`, `pnpm run <script>`, and
+`pnpm run-script <script>` when they identify a script in the selected
+package. Put flag arguments for the script after `--`. Other pnpm forms
+still run and are marked incomparable. Source and lock changes are shown
+separately so planned changes can be compared. Current tarball and consumer
+lock evidence appears only when the latest pack attempt passes.
 Reports record steps and sanitized failures and omit child process output and
 raw test arguments. Treat private workspace
 manifests, sources, artifacts, and reports as private. Remove the disposable
